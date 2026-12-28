@@ -2,3 +2,4 @@
 /.algazel/
 /.local/
 .DS_Store
+/target/
