@@ -1,3 +1,4 @@
+mod question;
 mod source;
 
 use anyhow::{Context, Result, ensure};
@@ -41,7 +42,18 @@ enum Action {
         #[arg(required = true)]
         files: Vec<String>,
     },
-    /// Reopen a full COMMIT:PATH:LINE locator from search.
+    /// Rank possible leads by shared words in explicitly named files.
+    Ask {
+        #[arg(long, default_value = "HEAD")]
+        rev: String,
+        /// Maximum matching lines across all files.
+        #[arg(short = 'k', long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+        question: String,
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Reopen a full COMMIT:PATH:LINE locator from search or ask.
     Show {
         locator: String,
         /// Extra lines before and after the cited line.
@@ -58,6 +70,8 @@ struct Evidence {
     line: usize,
     text: String,
     focus: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suggestion: Option<question::Suggestion>,
 }
 
 impl Evidence {
@@ -69,21 +83,44 @@ impl Evidence {
             line,
             text: text.to_owned(),
             focus,
+            suggestion: None,
         }
     }
 }
 
 #[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum View {
+    LiteralSearch,
+    MachineLeads {
+        files: Vec<String>,
+        minimum_shared_words: usize,
+    },
+    SourceWindow {
+        clipped_before: bool,
+        clipped_after: bool,
+    },
+}
+
+#[derive(Serialize)]
 struct Report {
+    #[serde(flatten, skip_serializing_if = "View::is_literal")]
+    view: View,
     revision: String,
     results: Vec<Evidence>,
     truncated: bool,
 }
 
+impl View {
+    fn is_literal(&self) -> bool {
+        matches!(self, Self::LiteralSearch)
+    }
+}
+
 fn run(cli: &Cli) -> Result<Report> {
     let mut results = vec![];
     let mut truncated = false;
-    let snapshot = match &cli.command {
+    let (snapshot, view) = match &cli.command {
         Action::Search {
             rev,
             limit,
@@ -108,10 +145,19 @@ fn run(cli: &Cli) -> Result<Report> {
                     }
                 }
             }
-            snapshot
+            (snapshot, View::LiteralSearch)
+        }
+        Action::Ask {
+            rev,
+            limit,
+            question,
+            files,
+        } => {
+            let snapshot = Snapshot::open(&cli.repo, rev)?;
+            return question::rank(&snapshot, question, files, *limit as usize);
         }
         Action::Show { locator, context } => {
-            let error = "expected a full COMMIT:PATH:LINE from search";
+            let error = "expected a full COMMIT:PATH:LINE from ask or search";
             let (rev, rest) = locator.split_once(':').context(error)?;
             let (path, number) = rest.rsplit_once(':').context(error)?;
             let line = number.parse::<usize>().context(error)?;
@@ -124,7 +170,8 @@ fn run(cli: &Cli) -> Result<Report> {
             let file = snapshot.document(path)?;
             let start = line.saturating_sub(*context as usize).max(1);
             let end = line.saturating_add(*context as usize);
-            for (i, content) in file.text.lines().enumerate().take(end).skip(start - 1) {
+            let mut lines = file.text.lines().enumerate();
+            for (i, content) in lines.by_ref().take(end).skip(start - 1) {
                 results.push(Evidence::new(
                     &snapshot,
                     &file,
@@ -137,10 +184,17 @@ fn run(cli: &Cli) -> Result<Report> {
                 results.iter().any(|r| r.focus),
                 "no line {line} at this revision"
             );
-            snapshot
+            (
+                snapshot,
+                View::SourceWindow {
+                    clipped_before: start > 1,
+                    clipped_after: lines.next().is_some(),
+                },
+            )
         }
     };
     Ok(Report {
+        view,
         revision: snapshot.revision,
         results,
         truncated,
@@ -165,7 +219,26 @@ fn render(cli: &Cli, report: Report) -> io::Result<()> {
         serde_json::to_writer(&mut out, &report)?;
         return writeln!(out);
     }
-    if report.results.is_empty() {
+    if let View::MachineLeads {
+        files,
+        minimum_shared_words,
+        ..
+    } = &report.view
+    {
+        writeln!(
+            out,
+            "Machine leads · relevance unchecked · {} {} @ {:.12}",
+            files.len(),
+            if files.len() == 1 { "file" } else { "files" },
+            report.revision
+        )?;
+        if report.results.is_empty() {
+            writeln!(
+                out,
+                "No line shared {minimum_shared_words} words in this selection. Try agz search with a shorter literal."
+            )?;
+        }
+    } else if report.results.is_empty() {
         writeln!(
             out,
             "No literal match in the selected files at {}.",
@@ -174,10 +247,21 @@ fn render(cli: &Cli, report: Report) -> io::Result<()> {
     }
     if let Action::Show { locator, .. } = &cli.command {
         writeln!(out, "{}", safe(locator))?;
+        if matches!(
+            report.view,
+            View::SourceWindow {
+                clipped_before: true,
+                ..
+            }
+        ) {
+            writeln!(out, "  … earlier lines omitted")?;
+        }
     }
+    let leads = matches!(report.view, View::MachineLeads { .. }) && !report.results.is_empty();
     for row in report.results {
         match cli.command {
             Action::Search { .. } => writeln!(out, "{}  {}", safe(&row.locator), safe(&row.text))?,
+            Action::Ask { .. } => question::render(&mut out, &row)?,
             Action::Show { .. } => writeln!(
                 out,
                 "{} {:>5} | {}",
@@ -186,6 +270,19 @@ fn render(cli: &Cli, report: Report) -> io::Result<()> {
                 safe(&row.text)
             )?,
         }
+    }
+    if let View::SourceWindow {
+        clipped_after: true,
+        ..
+    } = report.view
+    {
+        writeln!(out, "  … later lines omitted")?;
+    }
+    if leads {
+        writeln!(
+            out,
+            "Inspect in this repository with agz show 'COMMIT:PATH:LINE'"
+        )?;
     }
     if report.truncated {
         writeln!(

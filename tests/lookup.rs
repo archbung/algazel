@@ -151,3 +151,137 @@ fn reject_symlinks_and_escape_terminal_controls() {
     assert!(output.status.success());
     assert!(!output.stdout.contains(&27));
 }
+
+#[test]
+fn question_leads_keep_provenance_and_distinguish_clipping() {
+    let tmp = repo();
+    let root = tmp.path();
+    let path = "record 'A' 1.md";
+    fs::write(
+        root.join(path),
+        "first\r\nsecond\r\nViolet sail TRIAL\r\nlast\r\n",
+    )
+    .unwrap();
+    fs::write(root.join("copy"), "violet sail\nviolet sail\n").unwrap();
+    fs::copy(root.join("copy"), root.join("twin")).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Notes"]);
+    let question = "Where was the violet sail trial?";
+    let ties = success(root, &["ask", question, "twin", "copy"]);
+    let tied = ties["results"].as_array().unwrap();
+    assert_eq!(tied.len(), 4);
+    assert_eq!(tied[0]["path"], "twin");
+    assert_eq!(tied[0]["blob"], tied[2]["blob"]);
+    assert_ne!(tied[0]["locator"], tied[2]["locator"]);
+    let ask = ["ask", question, "copy", path, "copy", "-k", "2"];
+    let data = success(root, &ask);
+    assert_eq!(data["kind"], "machine_leads");
+    assert_eq!(data["files"], serde_json::json!(["copy", path]));
+    assert_eq!(data["truncated"], true);
+    assert_eq!(data["results"][1]["line"], 1);
+    let first = &data["results"][0];
+    assert_eq!(first["suggestion"]["origin"], "machine");
+    assert_eq!(first["suggestion"]["relevance"], "unchecked");
+    assert_eq!(
+        first["suggestion"]["matched_words"],
+        serde_json::json!(["sail", "trial", "violet"])
+    );
+    assert_eq!(first["text"], "Violet sail TRIAL");
+    assert_eq!(first["path"], path);
+    let locator = first["locator"].as_str().unwrap();
+    fs::write(root.join(path), "replacement").unwrap();
+    git(root, &["commit", "-qam", "Move on"]);
+    let window = success(root, &["show", locator, "-c", "0"]);
+    assert_eq!(window["kind"], "source_window");
+    assert_eq!(window["truncated"], false);
+    assert_eq!(window["clipped_before"], true);
+    assert_eq!(window["clipped_after"], true);
+    let source = &window["results"][0];
+    assert!(source.get("suggestion").is_none());
+    for key in ["path", "line", "locator", "blob", "text"] {
+        assert_eq!(source[key], first[key]);
+    }
+    let wider = success(root, &["show", locator]);
+    assert_eq!(wider["clipped_before"], false);
+    assert_eq!(wider["clipped_after"], false);
+    assert_eq!(wider["results"].as_array().unwrap().len(), 4);
+    let mut old = ask.to_vec();
+    old.extend(["--rev", "HEAD~1"]);
+    assert_eq!(data, success(root, &old));
+}
+
+#[test]
+fn weak_or_invalid_input_never_returns_partial_evidence() {
+    let tmp = repo();
+    let root = tmp.path();
+    let path = "notes [1].md";
+    fs::write(
+        root.join(path),
+        "ÉTOILE bleue\nbleue étoile\nblues étoiles\n",
+    )
+    .unwrap();
+    git(root, &["commit", "-qam", "Colors"]);
+    let q = "Étoile bleue?";
+    let data = success(root, &["ask", q, path, "-k", "2"]);
+    assert_eq!(data["truncated"], false);
+    assert_eq!(data["results"].as_array().unwrap().len(), 2);
+    assert_eq!(data["results"][0]["line"], 1);
+    let empty = success(root, &["ask", "blue star", path]);
+    assert_eq!(empty["results"], serde_json::json!([]));
+    for args in [
+        vec!["ask", "star star", path],
+        vec!["ask", "blue\nstar", path],
+        vec!["ask", q, "-k", "1", path, "binary"],
+        vec!["ask", q, "-k", "1", path, "absent"],
+    ] {
+        let result = command(root, &args);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        assert!(serde_json::from_slice::<Value>(&result.stderr).unwrap()["error"].is_string());
+    }
+}
+
+#[test]
+fn leads_do_not_authorize_a_conclusion_from_the_first_window() {
+    let tmp = repo();
+    let root = tmp.path();
+    fs::write(
+        root.join("hall"),
+        "May visitors borrow a blue lantern overnight?\nYes.\nReturn to desk.\nDemonstration only.",
+    )
+    .unwrap();
+    fs::write(
+        root.join("desk"),
+        "Blue lantern loans\nAsk the keeper.\nBring a card.\nReturn before dusk.",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "Lanterns"]);
+    let q = "Can visitors borrow a blue lantern overnight?";
+    let literal = success(root, &["search", q, "hall", "desk"]);
+    assert_eq!(literal["results"], serde_json::json!([]));
+    let args = ["ask", q, "hall", "desk"];
+    let hits = success(root, &args);
+    let plain = |args: &[&str]| {
+        let r = Command::new(env!("CARGO_BIN_EXE_agz"))
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(r.status.success() && r.stderr.is_empty());
+        String::from_utf8(r.stdout).unwrap()
+    };
+    let screen = plain(&args);
+    assert!(screen.contains("Machine leads") && screen.contains("relevance unchecked"));
+    for (i, qualification) in ["Demonstration only.", "Return before dusk."]
+        .iter()
+        .enumerate()
+    {
+        let locator = hits["results"][i]["locator"].as_str().unwrap();
+        assert!(screen.contains(locator));
+        let narrow = plain(&["show", locator]);
+        assert!(narrow.contains("later lines omitted") && !narrow.contains(qualification));
+        let expanded = plain(&["show", locator, "-c", "3"]);
+        assert!(expanded.contains(qualification) && !expanded.contains("omitted"));
+    }
+}
